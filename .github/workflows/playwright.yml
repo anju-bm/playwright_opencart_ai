@@ -1,17 +1,13 @@
-
-# To run manually:
-# Go to your repo → Actions → Playwright Tests → Run workflow
-# Choose your parameters → Run.
-
+# ─────────────────────────────────────────────────────────────
+# Run manually: GitHub repo → Actions → "Playwright Tests" → Run workflow
+# ─────────────────────────────────────────────────────────────
 name: 🎭 Playwright Tests
 
 on:
   push:
-    branches: [master]
-
+    branches: [master]          # change to [main] if your default branch is main
   pull_request:
     branches: [master]
-
   workflow_dispatch:
     inputs:
       test_suite:
@@ -26,7 +22,6 @@ on:
           - test:web
           - test:datadriven
         default: "test:e2e"
-
       browser:
         description: "Select browser"
         type: choice
@@ -34,8 +29,8 @@ on:
           - chromium
           - firefox
           - webkit
+          - all
         default: "chromium"
-
       mode:
         description: "Run mode"
         type: choice
@@ -43,70 +38,116 @@ on:
           - headless
           - headed
         default: "headless"
+      runner:
+        description: "Runner OS (ubuntu is cheapest; macos matches your laptop)"
+        type: choice
+        options:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+        default: "ubuntu-latest"
+
+# Least-privilege token
+permissions:
+  contents: read
+
+# Cancel older runs of the same branch/PR when a new commit arrives
+concurrency:
+  group: playwright-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
-    timeout-minutes: 60
-    runs-on: macos-latest
+    name: 🧪 ${{ matrix.browser }}
+    # push/PR → ubuntu-latest. Manual run → whatever you picked.
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false          # one browser failing won't cancel the others
+      matrix:
+        # push/PR → chromium only. Manual → chosen browser, or all three.
+        browser: ${{ fromJSON(inputs.browser == 'all' && '["chromium","firefox","webkit"]' || format('["{0}"]', inputs.browser || 'chromium')) }}
 
     steps:
       - name: 📥 Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: 🟢 Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: lts/*
+          cache: npm            # caches npm downloads, keyed on package-lock.json
 
       - name: 📦 Install Dependencies
         run: npm ci
 
-      - name: 🎭 Install Playwright Browsers
-        run: npx playwright install --with-deps
+      - name: 🎭 Install Playwright Browser (only the one needed)
+        run: npx playwright install --with-deps ${{ matrix.browser }}
 
       - name: ⚙ Create .env File
+        shell: bash
         run: cp .env.example .env
 
       - name: 🧪 Run Playwright Tests
         shell: bash
-        run: |
-          suite="${{ github.event.inputs.test_suite || 'test:e2e' }}"
-          browser="${{ github.event.inputs.browser || 'chromium' }}"
-          mode="${{ github.event.inputs.mode || 'headless' }}"
-
-          tag="${suite#test:}"
-
-          browserFlag="--project=$browser"
-
-          modeFlag=""
-          if [ "$mode" = "headed" ]; then
-            modeFlag="--headed"
-          fi
-
-          npx playwright test --grep "@$tag" $browserFlag $modeFlag --reporter=dot --output=test-results
         env:
           CI: "1"
+          SUITE: ${{ inputs.test_suite || 'test:e2e' }}
+          BROWSER: ${{ matrix.browser }}
+          MODE: ${{ inputs.mode || 'headless' }}
+        run: |
+          tag="${SUITE#test:}"
+          flags=(--grep "@$tag" --project="$BROWSER" --output=test-results)
+          if [ "$MODE" = "headed" ]; then
+            flags+=(--headed)
+          fi
+          echo "Running: npx playwright test ${flags[*]}"
+          npx playwright test "${flags[@]}"
+
+      - name: 📝 Job Summary
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          {
+            echo "### 🎭 Playwright – ${{ matrix.browser }}"
+            echo "- Suite: \`${{ inputs.test_suite || 'test:e2e' }}\`"
+            echo "- Runner: \`${{ inputs.runner || 'ubuntu-latest' }}\`"
+            echo "- Result: **${{ job.status }}**"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 📊 Upload Playwright HTML Report
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.browser }}
           path: reports/
           retention-days: 30
+          if-no-files-found: ignore
 
       - name: 📋 Upload Custom Report
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: custom-report
+          name: custom-report-${{ matrix.browser }}
           path: custom-report/
           retention-days: 30
+          if-no-files-found: ignore
 
       - name: 📈 Upload Allure Results
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: allure-results
+          name: allure-results-${{ matrix.browser }}
           path: allure-results/
           retention-days: 30
+          if-no-files-found: ignore
+
+      - name: 🐞 Upload Traces / Screenshots / Videos (failures only)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-evidence-${{ matrix.browser }}
+          path: test-results/
+          retention-days: 14
+          if-no-files-found: ignore
